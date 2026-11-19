@@ -41,6 +41,167 @@ from . import alignment
 from ._resources import resource_stream
 
 
+
+
+# ---------------------------------------------------------------------------
+# BioEmu 2 job setup helpers.
+#
+# Everything here is checked against the pinned bioemu2 0.1.0rc0 CLI: the
+# subcommands and options in ``bioemu2/cli.py``, the system schema in
+# ``bioemu2/data_interface/system.py`` and ``structure_hierarchy.py``, and the
+# cache variables read by ``msa/colabfold.py``, ``embedding_cache.py`` and
+# ``structure/templates.py``.
+# ---------------------------------------------------------------------------
+
+# Distinguishes "num_samples was not passed" from an explicit value, which the
+# propagate subcommand needs: it takes exactly one of --num-samples and --x0-xtc.
+_BIOEMU2_UNSET = object()
+# Top-level fields upstream's load_system_and_contacts() accepts; it raises on any other.
+_BIOEMU2_SYSTEM_FIELDS = ("entities", "bonds", "asym_id_to_author_id", "contacts")
+# Presets upstream's _load_potentials() requires for --potentials.
+_BIOEMU2_STEERING_SAMPLERS = ("edm_gd", "edm_fk", "edm_fkc")
+_BIOEMU2_SUBCOMMANDS = {
+    "equilibrium": "sample-equilibrium",
+    "structure": "predict-structure",
+    "propagate": "propagate",
+}
+
+
+def _bioemu2_positive_int(name, value):
+    """Reject anything the upstream IntRange(min=1) options would reject."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+def _bioemu2_option_string(name, value):
+    """Accept any non-empty string so upstream's click.Choice stays the authority."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string.")
+    return value
+
+
+def _bioemu2_model_name(name):
+    """Validate a name that becomes a directory under the job folder."""
+    if (
+        not isinstance(name, str)
+        or name in {"", ".", ".."}
+        or any(character in name for character in ("/", "\x00", "\n", "\r"))
+    ):
+        raise ValueError(f"Invalid BioEmu 2 model directory name: {name!r}.")
+    return name
+
+
+def _bioemu2_protein_entities(model, model_sequence):
+    """Build the entity list for the protein-only shortcuts.
+
+    ``model_sequence`` is one sequence, a list of up to 26 sequences, or a
+    mapping from explicit alphanumeric chain IDs to sequences.
+    """
+    if isinstance(model_sequence, str):
+        chains = (("A", model_sequence),)
+    elif isinstance(model_sequence, dict):
+        chains = model_sequence.items()
+    elif isinstance(model_sequence, (list, tuple)):
+        chains = (
+            (chr(ord("A") + index), sequence)
+            for index, sequence in enumerate(model_sequence)
+        )
+    else:
+        raise TypeError(f"Unsupported sequence type for model {model!r}.")
+    entities = []
+    chain_ids = set()
+    for chain_id, sequence in chains:
+        if sequence is None:
+            continue
+        chain_id = str(chain_id)
+        if not re.fullmatch(r"[A-Za-z0-9]{1,4}", chain_id) or chain_id in chain_ids:
+            raise ValueError(f"Invalid or duplicate chain ID {chain_id!r} in {model!r}.")
+        chain_ids.add(chain_id)
+        sequence = "".join(str(sequence).split()).upper()
+        if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
+            raise ValueError(f"Invalid protein sequence in {model!r}, chain {chain_id!r}.")
+        entities.append(
+            {"entity_type": "protein", "asym_ids": [chain_id], "sequence": sequence}
+        )
+    if not entities:
+        raise ValueError(f"No protein chains in {model!r}.")
+    return entities
+
+
+def _bioemu2_system_text(model, mapping):
+    """Serialize a native BioEmu 2 system mapping, checking only its top-level shape.
+
+    Every extra field is preserved as given. Upstream owns the rest: chain,
+    sequence, ligand, bond and contact validation all live in ``System``,
+    ``Contact`` and the entity models, and run when the CLI loads the file.
+    """
+    if not isinstance(mapping, dict):
+        raise TypeError(
+            f"System for model {model!r} must be a mapping, a path to a system YAML, or None."
+        )
+    unknown = sorted(key for key in mapping if key not in _BIOEMU2_SYSTEM_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"Unknown BioEmu 2 system fields {unknown} for model {model!r}; the upstream "
+            f"loader accepts {list(_BIOEMU2_SYSTEM_FIELDS)}."
+        )
+    entities = mapping.get("entities")
+    if not isinstance(entities, (list, tuple)) or not entities:
+        raise ValueError(f"System for model {model!r} needs a non-empty 'entities' list.")
+    try:
+        # JSON is a YAML subset and keeps sequences, chain IDs and CCD codes quoted.
+        return json.dumps(dict(mapping), indent=2) + "\n"
+    except TypeError as error:
+        raise TypeError(
+            f"System for model {model!r} is not JSON-serializable: {error}"
+        ) from error
+
+
+def _bioemu2_asset_map(label, value, names):
+    """Resolve one path shared by every model, or a model-keyed mapping of paths."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        unknown = sorted(name for name in value if name not in names)
+        if unknown:
+            raise ValueError(f"{label} names models that are not selected: {unknown}.")
+        return {name: path for name, path in value.items() if path is not None}
+    return {name: value for name in names}
+
+
+def _bioemu2_input_reference(label, path, filename, stage, copies):
+    """Stage a local input beside the launcher, or reference it on the execution host.
+
+    Staging records the source path rather than its bytes: a starting trajectory can be
+    large, and the same source can feed several jobs. It is copied and compared in
+    bounded chunks when the job is published.
+    """
+    if stage:
+        source = Path(os.fspath(path)).expanduser()
+        if not source.is_file():
+            raise FileNotFoundError(
+                f"{label} is not a readable file on the setup host: {source}. "
+                "Pass stage_inputs=False to reference a path on the execution host instead."
+            )
+        copies[filename] = source
+        return filename
+    return os.path.abspath(os.path.expanduser(os.fspath(path)))
+
+
+def _bioemu2_same_file_content(staged, source, chunk_size=1 << 20):
+    """Compare a staged file with its source without holding either in memory."""
+    if staged.stat().st_size != source.stat().st_size:
+        return False
+    with open(staged, "rb") as left, open(source, "rb") as right:
+        while True:
+            block = left.read(chunk_size)
+            if block != right.read(chunk_size):
+                return False
+            if not block:
+                return True
+
+
 def _escape_smiles(smiles: str) -> str:
     # JSON requires escaped backslashes
     return smiles.replace("\\", "\\\\")
@@ -3207,45 +3368,158 @@ class sequenceModels:
     def setUpBioEmu2(
         self,
         job_folder,
-        num_samples=8,
+        num_samples=_BIOEMU2_UNSET,
         *,
         models=None,
+        systems=None,
+        pdb_ids=None,
         mode="equilibrium",
         batch_size=None,
         seed=None,
         num_steps=None,
         bioemu2_executable="bioemu2",
+        checkpoint=None,
         checkpoint_path=None,
+        checkpoint_cache_dir=None,
         msa_cache_dir=None,
         sampler=None,
+        potentials=None,
         physicality_filter=None,
+        precision=None,
+        matmul_precision=None,
+        compile_denoiser=False,
+        x0_cif=None,
+        x0_xtc=None,
+        lag_time_ns=None,
+        stage_inputs=True,
         cache_dir=None,
     ):
-        """Write BioEmu 2 protein systems and return one shell command per model.
+        """Write BioEmu 2 jobs and return one shell command per model.
 
-        Each model's ``system.yaml`` and ``run.sh`` live under ``job_folder``.
-        BioEmu 2 writes ``output/topology.cif``, ``output/samples.xtc``, and
-        ``output/physicality.json``. All samples, including rejected frames,
+        Each model's inputs and ``run.sh`` live in their own directory under
+        ``job_folder``. BioEmu 2 writes ``output/topology.cif``,
+        ``output/samples.xtc``, ``output/system.yaml``, ``output/command.txt``
+        and ``output/physicality.json``. All samples, including rejected frames,
         remain in the trajectory. Use the report to select frames for analysis.
 
-        ``models`` selects a name or an iterable of names from ``self.sequences``.
-        Protein chains can be supplied as a single sequence, a list of up to
-        26 sequences, or a mapping from explicit alphanumeric chain IDs to
-        sequences.
-        ``mode`` is ``"equilibrium"`` or ``"structure"``. Sample count, batch
-        size, seed, and denoising steps are passed through to the upstream CLI.
+        **Systems.** Three sources name jobs, and a name may come from only one:
 
-        Set ``bioemu2_executable`` to the executable in the BioEmu 2 environment,
-        or make it available on PATH. ``checkpoint_path`` refers to the checkpoint
-        on the execution host, with its matching ``config.yaml`` beside it.
-        For offline execution, also populate ``msa_cache_dir`` with BioEmu 2
-        cache entries for the selected sequences. **The upstream CLI takes no
-        alignment argument**: it reads ``BIOEMU2_MSA_CACHE`` and, on a miss,
-        queries ``https://api.colabfold.com``. Setting a cache directory does
-        not disable that query -- it only changes where a hit is looked for --
-        so a cache entry must already exist for every sequence, and the CLI
-        must not be run with unpublished sequences on any host from which a
-        miss could reach the public service.
+        * ``models`` selects a name or an iterable of names from
+          ``self.sequences``, for protein-only systems. Chains can be supplied
+          as a single sequence, a list of up to 26 sequences, or a mapping from
+          explicit alphanumeric chain IDs to sequences. With no other source,
+          ``models=None`` selects every sequence, as before; once ``systems``
+          or ``pdb_ids`` is given, ``models=None`` selects none of them.
+        * ``systems`` maps a name to a native BioEmu 2 system mapping, to the
+          path of an existing system YAML, or to ``None``. This is the route to
+          ligands, DNA/RNA, mixed chains, modified residues, branched entities,
+          extra bonds and contact conditioning. The mapping is the upstream
+          schema itself -- ``entities``, ``bonds``, ``asym_id_to_author_id`` and
+          ``contacts`` -- written out unchanged, so every field upstream
+          supports is usable here and no BioEmu 2 install is needed to set a job
+          up. Only the top-level shape is checked: upstream's
+          ``load_system_and_contacts`` and the ``System``, entity and
+          ``Contact`` models validate chemistry and structure when the job runs.
+          ``None`` means no ``--system`` at all, which ``propagate`` accepts and
+          answers by deriving the system from ``--x0-cif``.
+        * ``pdb_ids`` maps a name to an RCSB PDB ID, passed as ``--pdb-id``.
+          The entry is downloaded as biological assembly 1, with all chains and
+          ligands, **by the execution host when the job runs**, so these jobs
+          are not offline-safe and their directory holds only ``run.sh``.
+
+        A multichain protein--ligand system with a contact::
+
+            models.setUpBioEmu2(
+                "jobs",
+                systems={
+                    "myoglobin": {
+                        "entities": [
+                            {"entity_type": "protein", "asym_ids": ["A"], "sequence": "MVLSEGEW..."},
+                            {"entity_type": "ligand", "asym_ids": ["B"], "ccd_code": "HEM"},
+                        ],
+                        "contacts": [
+                            {
+                                "token1": {"asym_id": "A", "res_id": 96},
+                                "token2": {"asym_id": "B", "atom_name": "FE"},
+                                "max_distance": 6.0,
+                            }
+                        ],
+                    }
+                },
+                num_samples=8,
+                checkpoint_path="/path/on/cluster/checkpoint.ckpt",
+                cache_dir="/path/on/cluster/bioemu2_caches",
+            )
+
+        **Modes.** ``mode`` selects the subcommand: ``"equilibrium"``
+        (``sample-equilibrium``), ``"structure"`` (``predict-structure``) or
+        ``"propagate"`` (``propagate``). Propagation needs ``x0_cif``, whose
+        atoms must match the system, and ``lag_time_ns``; upstream recommends
+        1 to 1000 ns, and lags beyond a few milliseconds effectively stop
+        conditioning on the starting structure. Give ``x0_xtc`` to sample one
+        endpoint per input frame, or ``num_samples`` to sample that many
+        endpoints from the single structure in ``x0_cif`` -- exactly one of the
+        two, per model. ``x0_cif``, ``x0_xtc`` and ``potentials`` each take one
+        path shared by every model or a mapping from model name to path.
+        Propagation refuses to write into a directory that already holds
+        ``samples.xtc``, ``samples_*.xtc`` or ``physicality.json``, so a
+        finished propagate job cannot be resumed or re-run in place.
+
+        **Sampling and speed.** ``num_samples`` defaults to 8, and
+        ``batch_size``, ``seed`` and ``num_steps`` pass through. ``sampler``
+        selects the upstream preset (``edm`` by default upstream, with
+        ``edm_gd``, ``edm_fk`` and ``edm_fkc`` steered) and
+        ``physicality_filter`` the per-frame checks. ``potentials`` points at a
+        YAML with a top-level ``potentials:`` list, replacing the default
+        physicality potentials; upstream requires a steered sampler for it, so
+        that pairing is checked here. ``precision``, ``matmul_precision`` and
+        ``compile_denoiser`` are the upstream speed options. All of them are
+        recorded in the launcher, so a run's effective settings are readable
+        from the job directory.
+
+        **Checkpoints.** ``checkpoint_path`` is a local checkpoint file on the
+        execution host, with its matching ``config.yaml`` beside it.
+        ``checkpoint`` instead names a checkpoint in the ``microsoft/bioemu2``
+        Hugging Face repository (``bioemu2-preview`` in this release), and
+        ``checkpoint_cache_dir`` places the Hugging Face cache; neither can be
+        combined with ``checkpoint_path``. With no checkpoint argument the CLI
+        uses its default Hugging Face checkpoint, which needs either a
+        populated cache or network access.
+
+        **Staging.** With ``stage_inputs`` true, every input the setup host can
+        read -- a system YAML given by path, ``potentials``, ``x0_cif`` and
+        ``x0_xtc`` -- is copied into the model directory and referenced by
+        relative name, so the job is self-contained and a changed input is
+        caught by the consistency check below. Those files are streamed, not
+        held in memory, so a large starting trajectory costs disk and not RAM.
+        Set ``stage_inputs=False`` to
+        pass those paths through as absolute paths on the execution host, for
+        files that do not exist on the setup host; nothing is read or copied
+        then, and a large trajectory is not duplicated.
+
+        **Caches and network access.** ``cache_dir`` places all four upstream
+        caches under one directory -- ``BIOEMU2_MSA_CACHE``,
+        ``BIOEMU2_EMBEDS_CACHE``, ``BIOEMU2_CCD_CACHE`` and
+        ``BIOEMU2_TEMPLATE_CACHE``. Without it each defaults beneath
+        ``~/.cache/bioemu2``, which writes into the execution host's home
+        directory. ``msa_cache_dir`` overrides the MSA cache alone. Setting up a
+        job never touches the network. Running one can, in these cases only:
+
+        * Any system with a protein chain is embedded from an MSA. **The
+          upstream CLI takes no alignment argument**: it reads
+          ``BIOEMU2_MSA_CACHE`` and, on a miss, queries
+          ``https://api.colabfold.com``. A cache directory only changes where a
+          hit is looked for, so an entry must already exist for every sequence,
+          and the CLI must not be run with unpublished sequences on any host
+          from which a miss could reach the public service. Systems with no
+          protein chain use an empty MSA and never query ColabFold.
+        * A ligand or branched monomer given by CCD code needs its component
+          file, fetched from ``https://files.rcsb.org/ligands/download`` on a
+          ``BIOEMU2_CCD_CACHE`` miss.
+        * ``checkpoint``, or no checkpoint argument at all, resolves through the
+          Hugging Face cache and downloads on a miss.
+        * Steered samplers load reference CCD data from Hugging Face.
+        * ``pdb_ids`` downloads the entry from RCSB.
 
         The upstream *Python* API does accept an alignment directly:
         ``get_msa(system, source=Path(...))`` reads a local A3M and
@@ -3253,68 +3527,81 @@ class sequenceModels:
         step. That is the route to use for sequences that must never leave the
         host, and the fallback if the CLI cache route fails.
 
-        ``cache_dir`` places all four upstream caches under one directory --
-        ``BIOEMU2_MSA_CACHE``, ``BIOEMU2_EMBEDS_CACHE``, ``BIOEMU2_CCD_CACHE``
-        and ``BIOEMU2_TEMPLATE_CACHE``. Without it each defaults beneath
-        ``~/.cache/bioemu2``, which writes into the execution host's home
-        directory. ``msa_cache_dir`` overrides the MSA cache alone.
+        **Executable.** Set ``bioemu2_executable`` to the executable in the
+        BioEmu 2 environment, or make it available on PATH.
 
-        ``sampler`` selects the upstream sampling algorithm (``edm`` by
-        default upstream) and ``physicality_filter`` selects the per-frame
-        physicality checks; both are recorded in the launcher so a run's
-        effective settings are readable from the job directory.
+        **Reuse.** Reuse a job directory with identical inputs and settings to
+        resume interrupted sampling: every staged file is compared byte for
+        byte and a difference raises ``FileExistsError`` instead of overwriting
+        the job. Use a separate job directory for changed inputs or settings,
+        and run one process per output directory.
 
-        Reuse a job directory with identical inputs and settings to resume
-        interrupted sampling. Use a separate job directory for changed inputs
-        or settings, and run one process per output directory.
+        Context-parallel sampling (``bioemu2.cp``, which needs ``torchrun`` and
+        a square mesh of at least four GPUs) and ``convert-boltz`` are not
+        wrapped here.
         """
-        subcommands = {
-            "equilibrium": "sample-equilibrium",
-            "structure": "predict-structure",
-        }
-        if mode not in subcommands:
-            raise ValueError("mode must be 'equilibrium' or 'structure'.")
+        if mode not in _BIOEMU2_SUBCOMMANDS:
+            raise ValueError(
+                "mode must be 'equilibrium', 'structure' or 'propagate'."
+            )
+        propagating = mode == "propagate"
 
-        if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
-            raise ValueError("num_samples must be a positive integer.")
-        for name, value in (
-            ("batch_size", batch_size),
-            ("num_steps", num_steps),
-        ):
-            if value is not None and (
-                isinstance(value, bool) or not isinstance(value, int) or value < 1
-            ):
-                raise ValueError(f"{name} must be a positive integer.")
+        num_samples_given = num_samples is not _BIOEMU2_UNSET
+        if num_samples_given:
+            _bioemu2_positive_int("num_samples", num_samples)
+        for name, value in (("batch_size", batch_size), ("num_steps", num_steps)):
+            if value is not None:
+                _bioemu2_positive_int(name, value)
         if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
             raise ValueError("seed must be an integer.")
+        if not isinstance(compile_denoiser, bool):
+            raise ValueError("compile_denoiser must be a boolean.")
+
+        for name, value in (
+            ("sampler", sampler),
+            ("physicality_filter", physicality_filter),
+            ("precision", precision),
+            ("matmul_precision", matmul_precision),
+            ("checkpoint", checkpoint),
+        ):
+            if value is not None:
+                _bioemu2_option_string(name, value)
+
+        # Upstream's _load_potentials() rejects --potentials without a steered sampler,
+        # and its --sampler default is edm, so an unset sampler is a conflict too.
+        if potentials is not None and sampler not in _BIOEMU2_STEERING_SAMPLERS:
+            raise ValueError(
+                "potentials requires sampler to be one of "
+                f"{list(_BIOEMU2_STEERING_SAMPLERS)}."
+            )
+        if checkpoint is not None and checkpoint_path is not None:
+            raise ValueError("Provide checkpoint or checkpoint_path, not both.")
+        if checkpoint_cache_dir is not None and checkpoint_path is not None:
+            raise ValueError("checkpoint_cache_dir cannot be combined with checkpoint_path.")
+
+        if propagating:
+            if lag_time_ns is None:
+                raise ValueError("mode='propagate' requires lag_time_ns.")
+            if isinstance(lag_time_ns, bool) or not isinstance(lag_time_ns, (int, float)):
+                raise ValueError("lag_time_ns must be a positive number of nanoseconds.")
+            lag_time_ns = float(lag_time_ns)
+            if not math.isfinite(lag_time_ns) or lag_time_ns <= 0:
+                raise ValueError("lag_time_ns must be a positive number of nanoseconds.")
+        else:
+            for name, value in (
+                ("x0_cif", x0_cif),
+                ("x0_xtc", x0_xtc),
+                ("lag_time_ns", lag_time_ns),
+            ):
+                if value is not None:
+                    raise ValueError(f"{name} is only available with mode='propagate'.")
 
         executable = os.fspath(bioemu2_executable)
         if not executable:
             raise ValueError("bioemu2_executable must name an executable.")
         if not isinstance(bioemu2_executable, str) or os.sep in executable:
             executable = os.path.abspath(os.path.expanduser(executable))
-        arguments = [
-            executable, subcommands[mode], "--system", "system.yaml",
-            "--out", "output", "--num-samples", str(num_samples),
-        ]
-        for flag, value in (
-            ("--batch-size", batch_size),
-            ("--seed", seed),
-            ("--num-steps", num_steps),
-        ):
-            if value is not None:
-                arguments.extend((flag, str(value)))
-        for flag, value in (
-            ("--sampler", sampler),
-            ("--physicality-filter", physicality_filter),
-        ):
-            if value is not None:
-                if not isinstance(value, str) or not value:
-                    raise ValueError(f"{flag} must be a non-empty string.")
-                arguments.extend((flag, value))
-        if checkpoint_path is not None:
-            checkpoint = os.path.abspath(os.path.expanduser(checkpoint_path))
-            arguments.extend(("--checkpoint-path", checkpoint))
+
         # Every upstream cache otherwise defaults beneath ~/.cache/bioemu2 on the execution host.
         environment = {}
         if cache_dir is not None:
@@ -3325,89 +3612,216 @@ class sequenceModels:
             environment["BIOEMU2_TEMPLATE_CACHE"] = os.path.join(root, "templates")
         if msa_cache_dir is not None:
             environment["BIOEMU2_MSA_CACHE"] = os.path.abspath(os.path.expanduser(msa_cache_dir))
+        env_prefix = []
         if environment:
-            arguments[:0] = ["env"] + [
+            env_prefix = ["env"] + [
                 f"{name}={value}" for name, value in sorted(environment.items())
             ]
-        launcher = (
-            '#!/usr/bin/env bash\n'
-            'cd -- "$(dirname -- "$0")" || exit 1\n'
-            f'exec {shlex.join(arguments)}\n'
-        )
 
+        if systems is not None and not isinstance(systems, dict):
+            raise TypeError("systems must be a mapping from model name to system.")
+        if pdb_ids is not None and not isinstance(pdb_ids, dict):
+            raise TypeError("pdb_ids must be a mapping from model name to PDB ID.")
+
+        named_systems = systems is not None or pdb_ids is not None
         if models is None:
-            selected = self.sequences
+            selected = {} if named_systems else dict(self.sequences)
         elif isinstance(models, str):
             selected = {models: self.sequences[models]}
         else:
             selected = {model: self.sequences[model] for model in models}
 
-        job_folder = Path(job_folder).expanduser()
+        # One source per name, so a job's inputs are unambiguous.
+        sources = {name: "sequence" for name in selected}
+        for source, mapping in (("system", systems or {}), ("pdb_id", pdb_ids or {})):
+            for name in mapping:
+                if name in sources:
+                    raise ValueError(
+                        f"Model {name!r} is defined both as a {sources[name]} and as a {source}."
+                    )
+                sources[name] = source
+        for name in sources:
+            _bioemu2_model_name(name)
+
+        names = list(sources)
+        potentials_by_model = _bioemu2_asset_map("potentials", potentials, names)
+        x0_cif_by_model = _bioemu2_asset_map("x0_cif", x0_cif, names)
+        x0_xtc_by_model = _bioemu2_asset_map("x0_xtc", x0_xtc, names)
+
         inputs = {}
-        for model in selected:
-            if (
-                not isinstance(model, str)
-                or model in {"", ".", ".."}
-                or any(character in model for character in ("/", "\x00", "\n", "\r"))
-            ):
-                raise ValueError(f"Invalid BioEmu 2 model directory name: {model!r}.")
-            model_sequence = self.sequences[model]
-            if isinstance(model_sequence, str):
-                chains = (("A", model_sequence),)
-            elif isinstance(model_sequence, dict):
-                chains = model_sequence.items()
-            elif isinstance(model_sequence, (list, tuple)):
-                chains = (
-                    (chr(ord("A") + index), sequence)
-                    for index, sequence in enumerate(model_sequence)
-                )
+        for name in names:
+            # Generated system and launcher text stay in memory; file-backed inputs are
+            # staged by path and streamed when the job is published.
+            texts = {}
+            copies = {}
+            arguments = [executable, _BIOEMU2_SUBCOMMANDS[mode]]
+
+            if sources[name] == "sequence":
+                texts["system.yaml"] = (
+                    json.dumps(
+                        {
+                            "entities": _bioemu2_protein_entities(name, self.sequences[name]),
+                            "bonds": [],
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                arguments.extend(("--system", "system.yaml"))
+            elif sources[name] == "system":
+                system = systems[name]
+                if system is None:
+                    if not propagating:
+                        raise ValueError(
+                            f"System for model {name!r} is None, which only mode='propagate' "
+                            "supports: it derives the system from x0_cif."
+                        )
+                elif isinstance(system, (str, os.PathLike)):
+                    reference = _bioemu2_input_reference(
+                        f"System for model {name!r}",
+                        system,
+                        "system.yaml",
+                        stage_inputs,
+                        copies,
+                    )
+                    arguments.extend(("--system", reference))
+                else:
+                    texts["system.yaml"] = _bioemu2_system_text(name, system).encode("utf-8")
+                    arguments.extend(("--system", "system.yaml"))
             else:
-                raise TypeError(f"Unsupported sequence type for model {model!r}.")
-            entities = []
-            chain_ids = set()
-            for chain_id, sequence in chains:
-                if sequence is None:
-                    continue
-                chain_id = str(chain_id)
-                if not re.fullmatch(r"[A-Za-z0-9]{1,4}", chain_id) or chain_id in chain_ids:
-                    raise ValueError(f"Invalid or duplicate chain ID {chain_id!r} in {model!r}.")
-                chain_ids.add(chain_id)
-                sequence = "".join(str(sequence).split()).upper()
-                if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
-                    raise ValueError(f"Invalid protein sequence in {model!r}, chain {chain_id!r}.")
-                entities.append(
-                    {"entity_type": "protein", "asym_ids": [chain_id], "sequence": sequence}
+                pdb_id = pdb_ids[name]
+                if not isinstance(pdb_id, str) or not pdb_id.strip():
+                    raise ValueError(f"PDB ID for model {name!r} must be a non-empty string.")
+                arguments.extend(("--pdb-id", pdb_id.strip()))
+
+            arguments.extend(("--out", "output"))
+
+            model_x0_xtc = x0_xtc_by_model.get(name)
+            if propagating and model_x0_xtc is not None and num_samples_given:
+                raise ValueError(
+                    f"Model {name!r} has both x0_xtc and num_samples; propagation takes "
+                    "exactly one of them."
                 )
-            if not entities:
-                raise ValueError(f"No protein chains in {model!r}.")
-            # JSON is a YAML subset and keeps sequence and chain IDs quoted.
-            system = json.dumps({"entities": entities, "bonds": []}, indent=2) + "\n"
-            inputs[model] = {"system.yaml": system, "run.sh": launcher}
+            model_samples = (
+                num_samples
+                if num_samples_given
+                else (None if (propagating and model_x0_xtc is not None) else 8)
+            )
+            if model_samples is not None:
+                arguments.extend(("--num-samples", str(model_samples)))
+
+            for flag, value in (
+                ("--batch-size", batch_size),
+                ("--seed", seed),
+                ("--num-steps", num_steps),
+                ("--sampler", sampler),
+                ("--physicality-filter", physicality_filter),
+            ):
+                if value is not None:
+                    arguments.extend((flag, str(value)))
+            if checkpoint_path is not None:
+                arguments.extend(
+                    ("--checkpoint-path", os.path.abspath(os.path.expanduser(checkpoint_path)))
+                )
+            if checkpoint is not None:
+                arguments.extend(("--checkpoint", checkpoint))
+            if checkpoint_cache_dir is not None:
+                arguments.extend(
+                    (
+                        "--checkpoint-cache-dir",
+                        os.path.abspath(os.path.expanduser(checkpoint_cache_dir)),
+                    )
+                )
+            if name in potentials_by_model:
+                arguments.extend(
+                    (
+                        "--potentials",
+                        _bioemu2_input_reference(
+                            f"potentials for model {name!r}",
+                            potentials_by_model[name],
+                            "potentials.yaml",
+                            stage_inputs,
+                            copies,
+                        ),
+                    )
+                )
+            if precision is not None:
+                arguments.extend(("--precision", precision))
+            if matmul_precision is not None:
+                arguments.extend(("--matmul-precision", matmul_precision))
+            if compile_denoiser:
+                arguments.append("--compile-denoiser")
+
+            if propagating:
+                if name not in x0_cif_by_model:
+                    raise ValueError(f"Model {name!r} needs x0_cif for mode='propagate'.")
+                arguments.extend(
+                    (
+                        "--x0-cif",
+                        _bioemu2_input_reference(
+                            f"x0_cif for model {name!r}",
+                            x0_cif_by_model[name],
+                            "x0.cif",
+                            stage_inputs,
+                            copies,
+                        ),
+                    )
+                )
+                if model_x0_xtc is not None:
+                    arguments.extend(
+                        (
+                            "--x0-xtc",
+                            _bioemu2_input_reference(
+                                f"x0_xtc for model {name!r}",
+                                model_x0_xtc,
+                                "x0.xtc",
+                                stage_inputs,
+                                copies,
+                            ),
+                        )
+                    )
+                arguments.extend(("--lag-time-ns", repr(lag_time_ns)))
+
+            texts["run.sh"] = (
+                '#!/usr/bin/env bash\n'
+                'cd -- "$(dirname -- "$0")" || exit 1\n'
+                f'exec {shlex.join(env_prefix + arguments)}\n'
+            ).encode("utf-8")
+            inputs[name] = (texts, copies)
 
         if not inputs:
             return []
+        job_folder = Path(job_folder).expanduser()
         job_folder.mkdir(parents=True, exist_ok=True)
         jobs = []
-        for model, files in inputs.items():
+        differs = "Existing BioEmu 2 job differs at {}. Use a new job directory."
+        for model, (texts, copies) in inputs.items():
             model_folder = job_folder / model
             if not model_folder.exists():
-                # Publish both job inputs together so an interrupted setup can be retried.
+                # Publish all job inputs together so an interrupted setup can be retried.
                 with TemporaryDirectory(dir=job_folder, prefix=".bioemu2-") as staging:
                     prepared = Path(staging) / "job"
                     prepared.mkdir()
-                    for filename, content in files.items():
-                        (prepared / filename).write_text(content, encoding="utf-8")
+                    for filename, content in texts.items():
+                        (prepared / filename).write_bytes(content)
+                    for filename, source in copies.items():
+                        # copyfile streams the source instead of materializing it.
+                        shutil.copyfile(source, prepared / filename)
                     try:
                         prepared.rename(model_folder)
                     except OSError:
                         if not model_folder.is_dir():
                             raise
-            for filename, content in files.items():
+            for filename, content in texts.items():
                 destination = model_folder / filename
-                if not destination.is_file() or destination.read_text(encoding="utf-8") != content:
-                    raise FileExistsError(
-                        f"Existing BioEmu 2 job differs at {destination}. Use a new job directory."
-                    )
+                if not destination.is_file() or destination.read_bytes() != content:
+                    raise FileExistsError(differs.format(destination))
+            for filename, source in copies.items():
+                destination = model_folder / filename
+                if not destination.is_file() or not _bioemu2_same_file_content(
+                    destination, source
+                ):
+                    raise FileExistsError(differs.format(destination))
             jobs.append(f"bash -- {shlex.quote(str(model_folder / 'run.sh'))}\n")
 
         return jobs
