@@ -11,6 +11,8 @@ import json
 import time
 import re
 import os
+import sys
+import traceback
 
 # Argument parsing
 parser = argparse.ArgumentParser()
@@ -651,6 +653,22 @@ def _get_checkpoint_step(simulation):
     except Exception:
         return None
 
+def _has_barostat(system):
+    return any(isinstance(force, omm.MonteCarloBarostat) for force in system.getForces())
+
+def _add_production_barostat(system, temperature_kelvin):
+    """Add the 1 bar Monte Carlo barostat used from NPT equilibration onwards.
+
+    Production runs at constant pressure. The barostat is a Force of the System and is
+    not stored in a checkpoint, so a resumed run must add it again before continuing;
+    otherwise the continuation silently runs at constant volume.
+    Returns True if a barostat was added, False if one was already present.
+    """
+    if _has_barostat(system):
+        return False
+    system.addForce(omm.MonteCarloBarostat(1 * u.bar, temperature_kelvin * u.kelvin))
+    return True
+
 # Define function to get the current time
 def current_time():
     return time.time()
@@ -864,6 +882,12 @@ try:
 
         # Determine the correct chunk to start from
         chunk = last_step // chunk_steps
+
+        # A checkpoint does not carry the barostat: restore constant-pressure production.
+        if has_box:
+            if _add_production_barostat(system, temperature):
+                simulation.context.reinitialize(preserveState=True)
+            print(f'\tResuming production at constant pressure (1 bar, {temperature} K): barostat restored.')
     else:
         print('\tAdding positional restraint force')
         # Add a restraint force to the system
@@ -943,8 +967,7 @@ try:
         print('\tInitializing Monte Carlo Barostat:')
         print(f'\tTemperature: {temperature} K')
         print(f'\tPressure: 1 bar')
-        barostat = omm.MonteCarloBarostat(1 * u.bar, temperature * u.kelvin)
-        system.addForce(barostat)
+        _add_production_barostat(system, temperature)
         simulation.context.reinitialize(preserveState=True)
         simulation.context.setVelocitiesToTemperature(temperature * u.kelvin)
 
@@ -1044,3 +1067,5 @@ try:
 
 except Exception as e:
     print(f"An error occurred: {e}")
+    traceback.print_exc()
+    sys.exit(1)
