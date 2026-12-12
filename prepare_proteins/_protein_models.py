@@ -13957,6 +13957,7 @@ make sure of reading the target sequences with the function readTargetSequences(
                             angles,
                             regional_spawning,
                             constraint_level,
+                            energy_by_residue,
                         ]
                     )
                     and not continue_all

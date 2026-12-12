@@ -102,3 +102,33 @@ def test_ebr_peptide_path_unchanged(tmp_path, monkeypatch):
     assert any("_addEnergyByResidueToPELEconf.py" in l and "--peptide" in l for l in lines)
     restart = open("pele/prot-LIG/input_restart.yaml").read()
     assert "restart: true" in restart and "adaptive_restart" not in restart
+
+
+def test_ebr_two_models_each_get_full_sequence(tmp_path, monkeypatch):
+    # `continuation` is shared by the per-model loop: it must be reset after each EBR model, or the
+    # second one would skip its debug setup and EBR edit and restart from a non-existent output.
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("protmodels")
+    for p in ("prota", "protb"):
+        os.makedirs("models/" + p)
+        open("protmodels/%s.pdb" % p, "w").write(PDB)
+        open("models/%s/%s-LIG-0.pdb" % (p, p), "w").write(PDB)
+    open("input.yaml", "w").write('chain: "L"\nresname: "LIG"\nseed: 1\n')
+    m = prepare_proteins.proteinModels("protmodels")
+    jobs = m.setUpPELECalculation("pele", "models", "input.yaml", energy_by_residue=True,
+                                  energy_by_residue_type="all", ebr_new_flag=True, equilibration=False,
+                                  ligand_equilibration_cst=False, constraint_level=None,
+                                  iterations=1, steps=1, use_peleffy=False, cpus=4)
+    assert len(jobs) == 2
+    for job in jobs:
+        lines = job.splitlines()
+        runs = [l.split()[-1] for l in lines if "pele_platform.main" in l]
+        assert runs == ["input.yaml", "input_restart.yaml"], lines
+        assert sum("_addEnergyByResidueToPELEconf.py" in l for l in lines) == 1
+
+
+def test_ebr_peptide_with_constraint_correction_runs_once(tmp_path, monkeypatch):
+    # 3eedc85 launched no restart here (continuation set by the constraint step, restart skipped for EBR)
+    lines = _job(tmp_path, monkeypatch, peptide=True, box_centers={("prot", "LIG"): [0.0, 0.0, 0.0]})
+    runs = [l.split()[-1] for l in lines if "pele_platform.main" in l]
+    assert runs == ["input.yaml", "input_restart.yaml"], lines
