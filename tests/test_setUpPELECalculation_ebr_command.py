@@ -52,3 +52,40 @@ def test_ebr_command_with_new_flag(tmp_path, monkeypatch):
 def test_ebr_command_without_new_flag(tmp_path, monkeypatch):
     args = _parse(_setup(tmp_path, monkeypatch, ebr_new_flag=False))
     assert args.energy_type == "all" and args.new_version is False
+
+
+def _job(tmp_path, monkeypatch, **kw):
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("protmodels"); os.makedirs("models/prot")
+    open("protmodels/prot.pdb", "w").write(PDB)
+    open("models/prot/prot-LIG-0.pdb", "w").write(PDB)
+    open("input.yaml", "w").write('chain: "L"\nresname: "LIG"\nseed: 1\n')
+    m = prepare_proteins.proteinModels("protmodels")
+    (job,) = m.setUpPELECalculation("pele", "models", "input.yaml", energy_by_residue=True,
+                                    energy_by_residue_type="all", ebr_new_flag=True, equilibration=False,
+                                    ligand_equilibration_cst=False,
+                                    iterations=1, steps=1, use_peleffy=False, cpus=4, **kw)
+    return job.splitlines()
+
+
+def _check_ebr_then_restart(lines):
+    # debug setup run, then the EBR edit, then the restart run that executes PELE
+    runs = [i for i, l in enumerate(lines) if "pele_platform.main" in l]
+    ebr = [i for i, l in enumerate(lines) if "_addEnergyByResidueToPELEconf.py" in l]
+    assert [lines[i].split()[-1] for i in runs] == ["input.yaml", "input_restart.yaml"], lines
+    assert len(ebr) == 1 and runs[0] < ebr[0] < runs[1]
+    assert os.path.exists("pele/prot-LIG/input_restart.yaml")
+    assert "debug: true" in open("pele/prot-LIG/input.yaml").read()
+    restart = open("pele/prot-LIG/input_restart.yaml").read()
+    assert "restart: true" in restart and "debug: true" not in restart
+
+
+def test_ebr_alone_still_runs_pele(tmp_path, monkeypatch):
+    # No other pele.conf modifier (constraint_level=None): EBR must still trigger the restart run.
+    _check_ebr_then_restart(_job(tmp_path, monkeypatch, constraint_level=None))
+
+
+def test_ebr_with_constraint_correction(tmp_path, monkeypatch):
+    lines = _job(tmp_path, monkeypatch)                  # default constraint_level=1
+    _check_ebr_then_restart(lines)
+    assert sum("pele_platform.main input_restart.yaml" in l for l in lines) == 1

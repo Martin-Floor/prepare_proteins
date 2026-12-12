@@ -13763,6 +13763,9 @@ make sure of reading the target sequences with the function readTargetSequences(
                         )
                     else:
                         command += "\n"
+                    # The script edits pele.conf after the debug setup run; PELE itself runs on
+                    # the restart (input_restart.yaml), like every other pele.conf modifier here.
+                    continuation = True
 
                 if protein in membrane_residues:
                     command += (
@@ -13935,7 +13938,9 @@ make sure of reading the target sequences with the function readTargetSequences(
                         + str(steps)+' '
                         + "\n"
                     )
-                if not energy_by_residue:
+                # With nonbonded_energy the run is launched below, after its own pele.conf edit.
+                # (The energy-by-residue edit no longer launches the run itself since e1e5a87.)
+                if not (energy_by_residue and nonbonded_energy != None):
                     command += (
                         "python -m pele_platform.main input_restart.yaml\n"
                     )
