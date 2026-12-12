@@ -13743,8 +13743,6 @@ make sure of reading the target sequences with the function readTargetSequences(
                         + ebr_script_name
                         + " output --energy_type "
                         + energy_by_residue_type
-                        + "--new_version "
-                        + new_version
                     )
                     if isinstance(ligand_energy_groups, dict):
                         command += (
@@ -13752,7 +13750,7 @@ make sure of reading the target sequences with the function readTargetSequences(
                         )
                         command += " --ligand_index " + str(ligand_index)
                     if ebr_new_flag:
-                        command += " --new_version "
+                        command += " --new_version"
                     if peptide:
                         command += " --peptide \n"
                         command += (
