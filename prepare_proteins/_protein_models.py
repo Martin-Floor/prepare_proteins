@@ -12742,7 +12742,8 @@ make sure of reading the target sequences with the function readTargetSequences(
         regional_best_fraction=0.2,
         constraint_level=1,
         restore_input_coordinates=False,
-        skip_connect_rewritting=False
+        skip_connect_rewritting=False,
+        skip_preprocess=False
     ):
         """
         Generates a PELE calculation for extracted poses. The function reads all the
@@ -12756,6 +12757,10 @@ make sure of reading the target sequences with the function readTargetSequences(
             Path to the folder containing input docking poses.
         input_yaml : str
             Path to the input YAML file used as a template for all runs.
+        skip_preprocess : bool, optional
+            Skip the platform's protein preprocessing (PPP), which runs serially on every input
+            structure and re-places some hydrogens. Use it only for structures that are already
+            PELE-ready, such as frames extracted from a previous PELE simulation.
         box_centers : dict, optional
             Dictionary specifying the centers of the simulation box for each model.
         distances : dict, optional
@@ -13399,6 +13404,9 @@ make sure of reading the target sequences with the function readTargetSequences(
                     )
                 if rescoring:
                     iyf.write("rescoring: true\n")
+
+                if skip_preprocess:
+                    iyf.write("skip_preprocess: true\n")
 
                 iyf.write("traj: trajectory.xtc\n")
                 iyf.write("working_folder: 'output'\n")

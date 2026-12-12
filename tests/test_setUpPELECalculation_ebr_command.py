@@ -132,3 +132,17 @@ def test_ebr_peptide_with_constraint_correction_runs_once(tmp_path, monkeypatch)
     lines = _job(tmp_path, monkeypatch, peptide=True, box_centers={("prot", "LIG"): [0.0, 0.0, 0.0]})
     runs = [l.split()[-1] for l in lines if "pele_platform.main" in l]
     assert runs == ["input.yaml", "input_restart.yaml"], lines
+
+
+def _input_yaml(tmp_path, monkeypatch, **kw):
+    _setup(tmp_path, monkeypatch, **kw)
+    return open("pele/prot-LIG/input.yaml").read().splitlines()
+
+
+def test_skip_preprocess_is_written_only_on_request(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir(); (tmp_path / "b").mkdir()
+    default = _input_yaml(tmp_path / "a", monkeypatch)
+    skipped = _input_yaml(tmp_path / "b", monkeypatch, skip_preprocess=True)
+    assert not any(l.startswith("skip_preprocess") for l in default)
+    assert [l for l in skipped if l != "skip_preprocess: true"] == default
+    assert skipped.count("skip_preprocess: true") == 1
