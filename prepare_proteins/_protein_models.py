@@ -13765,7 +13765,9 @@ make sure of reading the target sequences with the function readTargetSequences(
                         command += "\n"
                     # The script edits pele.conf after the debug setup run; PELE itself runs on
                     # the restart (input_restart.yaml), like every other pele.conf modifier here.
-                    continuation = True
+                    # Peptide jobs already get their restart from the `elif peptide:` branch below.
+                    if not peptide:
+                        continuation = True
 
                 if protein in membrane_residues:
                     command += (
